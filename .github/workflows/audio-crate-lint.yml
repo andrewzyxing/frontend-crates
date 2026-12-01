@@ -1,0 +1,21 @@
+name: Audio crate lint and feature checks
+on:
+  push:
+    branches: ['ci/audio-lint-20261201']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: fdd082712195893a14377697b866129ec9c11cc6
+          persist-credentials: false
+      - run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install nasm
+          cargo fmt --all --check
+          cargo clippy --locked -p dynamo-multimodal --all-targets --features audio-decode -- -D warnings
+          cargo test --locked -p dynamo-multimodal --features audio-decode
