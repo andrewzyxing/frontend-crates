@@ -550,6 +550,16 @@ mod tests {
     }
 
     #[test]
+    fn virtual_right_padding_rejects_pcm_longer_than_padded_length() {
+        let extractor = LogMelExtractor::new(config()).unwrap();
+        let limits = FeatureLimits::default();
+        assert!(matches!(
+            extractor.extract_with_right_padding(&[0.; 400], 16000, 320, 320, &limits),
+            Err(MmError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
     fn rejects_config_rate_and_allocation_limits() {
         let extractor = LogMelExtractor::new(config()).unwrap();
         assert!(
