@@ -1,0 +1,153 @@
+name: Qwen3-ASR truncation regression and CPU parity
+on:
+  push:
+    branches:
+      - 'ci/qwen3-audio-cpu-review-695-*'
+
+permissions:
+  contents: read
+
+env:
+  BASE: 1b81784d2772432db5a892291d4fbd056f10e93d
+  GIT_LFS_SKIP_SMUDGE: 1
+  RAYON_NUM_THREADS: 1
+
+jobs:
+  cpu:
+    name: Release audio suite and Hugging Face CPU parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin code and build environment
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/audio-cpu"
+          cp ci/qwen3-audio-cpu/{qwen3_audio_cpu_probe.rs,measure_audio_cpu.py,python_hf_compare.py} "$RUNNER_TEMP/audio-cpu"
+          test "$(git rev-parse HEAD^)" = "92b8a02400cf885c5909d29ed06a6e4e6347a623"
+          git rev-parse HEAD^ | sed 's/^/CANDIDATE=/' >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/audio-target" >> "$GITHUB_ENV"
+          git fetch --no-tags --depth=1 https://github.com/ai-dynamo/frontend-crates.git "$BASE"
+          rustc -Vv
+          uname -srvmo
+          lscpu | sed -n '1,23p'
+          if ! command -v nasm; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install nasm
+          fi
+      - name: Build same release probe at both revisions
+        run: |
+          set -eu
+          for rev in "$BASE" "$CANDIDATE"; do
+            git checkout -q --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            cp "$RUNNER_TEMP/audio-cpu/qwen3_audio_cpu_probe.rs" multimodal/examples/
+            cargo build --locked --release -p dynamo-multimodal --no-default-features --features audio-decode --example qwen3_audio_cpu_probe
+            cp "$CARGO_TARGET_DIR/release/examples/qwen3_audio_cpu_probe" "$RUNNER_TEMP/audio-cpu/$rev"
+            rm multimodal/examples/qwen3_audio_cpu_probe.rs
+          done
+      - name: Compare 30 timings per clip and revision, masks, and HF features
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/audio-cpu"
+          reference=https://raw.githubusercontent.com/andrewzyxing/sglang/efafd96c7d6a82e5ed284d71d0b810ccd2df4988/rust/sglang-processor/tests/fixtures/audio_parity/qwen3-asr-0.6b
+          curl --retry 3 -fsSL "$reference.audio.json" -o reference.json
+          curl --retry 3 -fsSL "$reference.features.f32le" -o reference.f32le
+          echo "f757b35580c53173926a85863175d6eebaf4437db0016bb713a49c3efe3db400  reference.json" | sha256sum -c
+          echo "a31d375b7e136fc2e2de46c63955cd0f2d21ac5064bde85d3dd8b40a5a7defcb  reference.f32le" | sha256sum -c
+          python3 measure_audio_cpu.py "$PWD/$BASE" "$PWD/$CANDIDATE" "$PWD"
+      - name: Test crate audio guards, generic NumPy reference, and codec pipeline
+        if: ${{ !cancelled() }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          cargo fmt --all --check
+          cargo test --locked --release -p dynamo-multimodal --no-default-features --features audio-decode --lib --test audio_reference --test audio_pipeline
+
+      - name: Install pinned CPU reference
+        run: |
+          set -eu
+          python3.12 -m venv "$RUNNER_TEMP/hf-venv"
+          "$RUNNER_TEMP/hf-venv/bin/pip" install --disable-pip-version-check --progress-bar off 'https://download-r2.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=5a6363570c753812540a05eb82380e329469cbe668643e88111414c12627711f' 'numpy==2.2.6' 'transformers==5.19.0'
+          cd "$RUNNER_TEMP/audio-cpu"
+          curl --retry 3 --max-time 30 -fsSL https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/preprocessor_config.json -o preprocessor_config.json
+          echo "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d  preprocessor_config.json" | sha256sum -c
+      - name: Compare release Rust and CPU Python Whisper preprocessing
+        env:
+          OMP_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          HF_HUB_OFFLINE: 1
+          TOKENIZERS_PARALLELISM: 'false'
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/audio-cpu"
+          "$RUNNER_TEMP/hf-venv/bin/python" python_hf_compare.py "$PWD/$CANDIDATE" "$PWD"
+
+  check:
+    name: Truncation red and green, default-feature Clippy and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CANDIDATE: 92b8a02400cf885c5909d29ed06a6e4e6347a623
+      OLD_SOURCE: fdd082712195893a14377697b866129ec9c11cc6
+      RED_COMMIT: c61f1e751297af5bc61029d7397bf5894f1d906f
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin regressions, source revisions and Linux tooling
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^2)" = "$RED_COMMIT"
+          git fetch --no-tags --depth=2 https://github.com/andrewzyxing/frontend-crates.git "$RED_COMMIT"
+          test "$(git rev-parse "$RED_COMMIT^")" = "$OLD_SOURCE"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/regression-target" >> "$GITHUB_ENV"
+          uname -srvmo
+          rustc -Vv
+          if ! command -v nasm; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install nasm
+          fi
+      - name: Each new regression must fail against the original release build
+        run: |
+          set -eu
+          git checkout --detach "$RED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$RED_COMMIT"
+          test -z "$(git status --porcelain)"
+          for name in audio::features::tests::virtual_right_padding_rejects_pcm_longer_than_padded_length models::qwen3_asr::tests::truncation_discards_pcm_before_reflecting_the_last_window; do
+            log="$RUNNER_TEMP/red-${name##*::}.log"
+            status=0
+            cargo test --locked --release -p dynamo-multimodal --no-default-features --features audio-decode --lib "$name" -- --exact > "$log" 2>&1 || status=$?
+            if test "$status" -ne 101 || ! grep -Fqx "test $name ... FAILED" "$log" || ! grep -Fq 'test result: FAILED. 0 passed; 1 failed;' "$log"; then
+              tail -50 "$log" | cut -c1-400
+              exit 1
+            fi
+            grep -E '^(test |test result:)' "$log" | cut -c1-400
+            grep -Fq "assertion failed:" "$log"
+            grep -A 1 -m 1 "panicked at" "$log" | cut -c1-400
+          done
+      - name: Each regression must pass on the exact candidate in release
+        run: |
+          set -eu
+          git checkout --detach "$CANDIDATE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git status --porcelain)"
+          for name in audio::features::tests::virtual_right_padding_rejects_pcm_longer_than_padded_length models::qwen3_asr::tests::truncation_discards_pcm_before_reflecting_the_last_window; do
+            log="$RUNNER_TEMP/green-${name##*::}.log"
+            cargo test --locked --release -p dynamo-multimodal --no-default-features --features audio-decode --lib "$name" -- --exact | tee "$log"
+            grep -Fqx "test $name ... ok" "$log"
+            grep -Fq 'test result: ok. 1 passed; 0 failed;' "$log"
+          done
+      - name: Check formatting and default features with audio decoding
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          cargo fmt --all --check
+          cargo clippy --locked -p dynamo-multimodal --all-targets --features audio-decode -- -D warnings
+          cargo test --locked -p dynamo-multimodal --features audio-decode
